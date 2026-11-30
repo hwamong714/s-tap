@@ -10,6 +10,10 @@ import 'screens/life_status_screen.dart';
 import 'screens/home_screen.dart';
 import 'screens/reset_password_screen.dart';
 
+// ============================================================
+// S-TAP 앱 초기화
+// ============================================================
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
@@ -21,19 +25,80 @@ Future<void> main() async {
   runApp(const STapApp());
 }
 
-class STapApp extends StatelessWidget {
+// ============================================================
+// S-TAP 앱 최상위 위젯
+//
+// - 앱 전체 로그아웃 이벤트 감시
+// - 일반 로그인 / 익명 로그인 로그아웃 지원
+// - 로그아웃 시 내비게이션 초기화
+// - AuthGate를 통한 로그인 화면 복귀
+// ============================================================
+
+class STapApp extends StatefulWidget {
   const STapApp({super.key});
+
+  @override
+  State<STapApp> createState() => _STapAppState();
+}
+
+class _STapAppState extends State<STapApp> {
+  StreamSubscription<AuthState>? _authSubscription;
+
+  GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
+
+  @override
+  void initState() {
+    super.initState();
+
+    // 앱이 실행되는 동안 로그아웃 상태를 계속 감시
+    _authSubscription = Supabase.instance.client.auth.onAuthStateChange.listen(
+      (data) {
+        if (!mounted) return;
+
+        // 일반 로그인 및 익명 로그인 모두 적용
+        if (data.event == AuthChangeEvent.signedOut) {
+          debugPrint('S-TAP 로그아웃 감지');
+
+          // Navigator를 새로 생성하여
+          // 기존 홈 화면 및 모든 하위 화면 제거
+          setState(() {
+            _navigatorKey = GlobalKey<NavigatorState>();
+          });
+
+          debugPrint('S-TAP 내비게이션 초기화 완료');
+        }
+      },
+
+      onError: (Object error, StackTrace stackTrace) {
+        debugPrint('S-TAP 인증 상태 감시 오류: ${error.runtimeType}');
+      },
+    );
+  }
+
+  @override
+  void dispose() {
+    _authSubscription?.cancel();
+
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      navigatorKey: _navigatorKey,
+
       debugShowCheckedModeBanner: false,
+
       title: 'S-TAP',
+
       theme: ThemeData(
         useMaterial3: true,
+
         colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF00A87E)),
+
         scaffoldBackgroundColor: const Color(0xFFF5FFFB),
       ),
+
       home: const AuthGate(),
     );
   }
@@ -61,8 +126,10 @@ class _AuthGateState extends State<AuthGate> {
   void initState() {
     super.initState();
 
+    // 현재 로그인 세션 확인
     _session = Supabase.instance.client.auth.currentSession;
 
+    // 로그인 상태 변경 감시
     _authSubscription = Supabase.instance.client.auth.onAuthStateChange.listen(
       (data) {
         if (!mounted) return;
@@ -70,20 +137,23 @@ class _AuthGateState extends State<AuthGate> {
         setState(() {
           _session = data.session;
 
-          // 비밀번호 재설정 링크를 통해 들어온 경우
+          // 비밀번호 재설정 링크로 들어온 경우
           if (data.event == AuthChangeEvent.passwordRecovery) {
             _isPasswordRecovery = true;
           }
 
-          // 로그아웃되면 복구 모드 종료
+          // 로그아웃 상태 처리
           if (data.event == AuthChangeEvent.signedOut) {
             _isPasswordRecovery = false;
+            _session = null;
           }
         });
       },
-      onError: (_, _) {
-        // 인증 스트림의 일시적인 네트워크 오류가
-        // 앱 전체 오류로 이어지지 않도록 처리합니다.
+
+      onError: (Object error, StackTrace stackTrace) {
+        // 인증 스트림의 오류가
+        // 앱 전체 오류로 이어지지 않도록 처리
+        debugPrint('AuthGate 인증 오류: ${error.runtimeType}');
       },
     );
   }
@@ -112,32 +182,37 @@ class _AuthGateState extends State<AuthGate> {
 
   @override
   Widget build(BuildContext context) {
-    // ========================================================
-    // 비밀번호 재설정 링크로 들어온 사용자
-    // ========================================================
+    // ==========================================================
+    // 1. 비밀번호 재설정 사용자
+    // ==========================================================
 
     if (_isPasswordRecovery && _session != null) {
       return ResetPasswordScreen(onFinished: _finishPasswordRecovery);
     }
 
-    // ========================================================
-    // 로그인하지 않은 사용자
-    // ========================================================
+    // ==========================================================
+    // 2. 로그인하지 않은 사용자
+    // ==========================================================
 
     if (_session == null) {
       return const LoginScreen();
     }
 
-    // ========================================================
-    // 일반 로그인 사용자
-    // ========================================================
+    // ==========================================================
+    // 3. 일반 로그인 및 익명 로그인 사용자
+    // ==========================================================
 
-    return const UserStateGate();
+    return UserStateGate(key: ValueKey(_session!.user.id));
   }
 }
 
 // ============================================================
 // 사용자 진행 상태 확인
+//
+// - 온보딩 완료 여부
+// - 초기 HQ-25 검사 완료 여부
+// - 초기 생활상태 검사 완료 여부
+// - 홈 화면 이동
 // ============================================================
 
 class UserStateGate extends StatefulWidget {
@@ -157,6 +232,10 @@ class _UserStateGateState extends State<UserStateGate> {
     _userStateFuture = _loadUserState();
   }
 
+  // ============================================================
+  // 사용자 진행 상태 불러오기
+  // ============================================================
+
   Future<UserRouteState> _loadUserState() async {
     final user = Supabase.instance.client.auth.currentUser;
 
@@ -168,9 +247,9 @@ class _UserStateGateState extends State<UserStateGate> {
       );
     }
 
-    // ========================================================
+    // ==========================================================
     // 1. 프로필 확인
-    // ========================================================
+    // ==========================================================
 
     final profile = await Supabase.instance.client
         .from('profiles_v2')
@@ -178,7 +257,7 @@ class _UserStateGateState extends State<UserStateGate> {
         .eq('id', user.id)
         .maybeSingle();
 
-    // 프로필이 없으면 아직 온보딩 전 상태
+    // 프로필이 없으면 온보딩 전 상태
     if (profile == null) {
       return const UserRouteState(
         profile: null,
@@ -189,8 +268,7 @@ class _UserStateGateState extends State<UserStateGate> {
 
     final onboardingCompleted = profile['onboarding_completed'] == true;
 
-    // 온보딩이 끝나지 않았다면
-    // 뒤의 검사 기록을 확인할 필요 없음
+    // 온보딩 미완료 상태
     if (!onboardingCompleted) {
       return UserRouteState(
         profile: profile,
@@ -199,9 +277,9 @@ class _UserStateGateState extends State<UserStateGate> {
       );
     }
 
-    // ========================================================
+    // ==========================================================
     // 2. 초기 HQ-25 검사 확인
-    // ========================================================
+    // ==========================================================
 
     final initialHq25 = await Supabase.instance.client
         .from('hq25_assessments')
@@ -213,8 +291,7 @@ class _UserStateGateState extends State<UserStateGate> {
 
     final hasInitialHq25 = initialHq25 != null;
 
-    // HQ-25를 아직 하지 않았다면
-    // 생활상태 기록까지 확인할 필요 없음
+    // HQ-25 초기검사 미완료
     if (!hasInitialHq25) {
       return UserRouteState(
         profile: profile,
@@ -223,9 +300,9 @@ class _UserStateGateState extends State<UserStateGate> {
       );
     }
 
-    // ========================================================
+    // ==========================================================
     // 3. 초기 생활상태 확인
-    // ========================================================
+    // ==========================================================
 
     final initialLifeStatus = await Supabase.instance.client
         .from('life_status_assessments')
@@ -244,37 +321,57 @@ class _UserStateGateState extends State<UserStateGate> {
     );
   }
 
+  // ============================================================
+  // 사용자 상태별 화면 구성
+  // ============================================================
+
   @override
   Widget build(BuildContext context) {
     return FutureBuilder<UserRouteState>(
       future: _userStateFuture,
+
       builder: (context, snapshot) {
-        // ====================================================
+        // ======================================================
+        // 인증 세션 확인
+        //
+        // 로그아웃 이후 사용자 정보 화면이
+        // 표시되는 것을 방지
+        // ======================================================
+
+        if (Supabase.instance.client.auth.currentSession == null) {
+          return const LoginScreen();
+        }
+
+        // ======================================================
         // 불러오는 중
-        // ====================================================
+        // ======================================================
 
         if (snapshot.connectionState == ConnectionState.waiting) {
           return const Scaffold(
             backgroundColor: Color(0xFFF5FFFB),
+
             body: Center(
               child: CircularProgressIndicator(color: Color(0xFF00A87E)),
             ),
           );
         }
 
-        // ====================================================
+        // ======================================================
         // 오류 발생
-        // ====================================================
+        // ======================================================
 
         if (snapshot.hasError) {
           return Scaffold(
             backgroundColor: const Color(0xFFF5FFFB),
+
             body: Center(
               child: Padding(
                 padding: const EdgeInsets.all(24),
+
                 child: Text(
                   '사용자 정보를 불러오는 중 오류가 발생했습니다.\n\n'
                   '${snapshot.error}',
+
                   textAlign: TextAlign.center,
                 ),
               ),
@@ -290,10 +387,10 @@ class _UserStateGateState extends State<UserStateGate> {
 
         final profile = state.profile;
 
-        // ====================================================
+        // ======================================================
         // 프로필 없음
         // → 온보딩
-        // ====================================================
+        // ======================================================
 
         if (profile == null) {
           return const OnboardingScreen();
@@ -301,34 +398,34 @@ class _UserStateGateState extends State<UserStateGate> {
 
         final onboardingCompleted = profile['onboarding_completed'] == true;
 
-        // ====================================================
+        // ======================================================
         // 온보딩 미완료
-        // ====================================================
+        // ======================================================
 
         if (!onboardingCompleted) {
           return const OnboardingScreen();
         }
 
-        // ====================================================
-        // HQ-25 초기검사 미완료
-        // ====================================================
+        // ======================================================
+        // 초기 HQ-25 검사 미완료
+        // ======================================================
 
         if (!state.hasInitialHq25) {
           return const Hq25IntroScreen();
         }
 
-        // ====================================================
+        // ======================================================
         // HQ-25 완료
-        // 생활상태 초기 입력 미완료
-        // ====================================================
+        // 초기 생활상태 입력 미완료
+        // ======================================================
 
         if (!state.hasInitialLifeStatus) {
           return const LifeStatusScreen();
         }
 
-        // ====================================================
+        // ======================================================
         // 온보딩 + HQ-25 + 생활상태 모두 완료
-        // ====================================================
+        // ======================================================
 
         return const HomeScreen();
       },
@@ -337,7 +434,7 @@ class _UserStateGateState extends State<UserStateGate> {
 }
 
 // ============================================================
-// 사용자 진행 상태 데이터
+// 사용자 진행 상태 데이터 모델
 // ============================================================
 
 class UserRouteState {
