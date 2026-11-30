@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_tts/flutter_tts.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:speech_to_text/speech_recognition_error.dart';
 import 'package:speech_to_text/speech_recognition_result.dart';
 import 'package:speech_to_text/speech_to_text.dart' as stt;
@@ -11,19 +12,22 @@ import '../services/conversation_ai_service.dart';
 import '../services/ai_conversation_storage_service.dart';
 
 // ============================================================
-// S-TAP AI 자유 대화 화면 v2.2
+// S-TAP AI 자유 대화 화면 v2.3
 //
 // - 일상 / 진로 / 취미 자유 대화
-// - 부드러운 존댓말(해요체) 첫 인사
+// - 부드러운 존댓말 첫 인사
 // - STT 음성 인식
 // - Gemini AI 응답
 // - TTS 음성 출력
+// - AI 음성 출력 ON / OFF
+// - 음소거 설정 저장 및 유지
+// - 마지막 AI 응답 다시 듣기
 // - 대화 기록 저장 및 이어하기
 // - 새 대화 시작 및 기록 삭제
 // - AI 이용 횟수 초과(429) 안내
 //
 // 웹 TTS 속도: 1.0
-// Android / iOS 네이티브 TTS 속도: 0.46
+// Android / iOS TTS 속도: 0.46
 // ============================================================
 
 class AiConversationScreen extends StatefulWidget {
@@ -74,6 +78,21 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
   bool _isSpeaking = false;
   bool _autoSending = false;
 
+  // ==========================================================
+  // AI 음성 출력 설정
+  // ==========================================================
+
+  static const String _aiVoicePreferenceKey = 'stap_ai_voice_enabled';
+
+  bool _aiVoiceEnabled = true;
+
+  bool _voicePreferenceReady = false;
+
+  bool _isSavingVoicePreference = false;
+
+  // 중단된 음성 재생 요청이 다시 실행되는 것을 방지
+  int _speechPlaybackGeneration = 0;
+
   // 대화 선택 화면 표시 여부
   bool _isChoosingConversation = true;
 
@@ -91,13 +110,11 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
 
   // 기존 ConversationAiService와 호환
   int _legacyGoalStep = 1;
+
   static const int _legacyTotalSteps = 100000;
 
   // ==========================================================
   // 1. 대화 영역별 첫 인사
-  //
-  // S-TAP AI v2.2
-  // 모든 대화에서 부드러운 존댓말(해요체) 사용
   // ==========================================================
 
   String get _openingMessage {
@@ -205,7 +222,7 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
     }
 
     try {
-      await _tts.stop();
+      await _stopAiSpeech();
     } catch (_) {}
 
     if (!mounted) return;
@@ -266,6 +283,7 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
         }
 
         _inputController.clear();
+
         _isChoosingConversation = false;
         _isListening = false;
       });
@@ -321,8 +339,6 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
 
   // ==========================================================
   // 7. 대화 선택
-  //
-  // 새 대화 / 이전 대화 / 삭제
   // ==========================================================
 
   Future<void> _chooseConversation({bool initial = false}) async {
@@ -364,7 +380,7 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
     }
 
     try {
-      await _tts.stop();
+      await _stopAiSpeech();
     } catch (_) {}
 
     if (!mounted) return;
@@ -459,11 +475,9 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
                                 overflow: TextOverflow.ellipsis,
                               ),
                               subtitle: Text(dateText),
-
                               onTap: () {
                                 Navigator.pop(sheetContext, id);
                               },
-
                               trailing: IconButton(
                                 tooltip: '대화 삭제',
                                 icon: const Icon(Icons.delete_outline),
@@ -537,6 +551,7 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
       setState(() {
         _isChoosingConversation = false;
       });
+
       return;
     }
 
@@ -549,6 +564,11 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
   // ==========================================================
 
   Future<void> _initializeVoice() async {
+    // 저장된 음성 출력 설정 먼저 불러오기
+    await _loadVoicePreference();
+
+    if (!mounted) return;
+
     try {
       final available = await _speech.initialize(
         onStatus: _onSpeechStatus,
@@ -594,33 +614,159 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
   }
 
   // ==========================================================
-  // 9. AI 음성 출력
+  // 9. 저장된 AI 음성 출력 설정 불러오기
+  // ==========================================================
+
+  Future<void> _loadVoicePreference() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+
+      if (!mounted) return;
+
+      setState(() {
+        _aiVoiceEnabled = prefs.getBool(_aiVoicePreferenceKey) ?? true;
+      });
+    } catch (error) {
+      debugPrint(
+        'AI 음성 설정 불러오기 오류: '
+        '${error.runtimeType}',
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _voicePreferenceReady = true;
+        });
+      }
+    }
+  }
+
+  // ==========================================================
+  // 10. AI 음성 출력 ON / OFF
+  // ==========================================================
+
+  Future<void> _toggleAiVoice() async {
+    if (!mounted || !_voicePreferenceReady || _isSavingVoicePreference) {
+      return;
+    }
+
+    final enabled = !_aiVoiceEnabled;
+
+    setState(() {
+      _aiVoiceEnabled = enabled;
+      _isSavingVoicePreference = true;
+
+      if (!enabled) {
+        _isSpeaking = false;
+      }
+    });
+
+    // 음소거 시 현재 음성 즉시 중단
+    if (!enabled) {
+      try {
+        await _stopAiSpeech();
+      } catch (error) {
+        debugPrint('TTS 중단 오류: ${error.runtimeType}');
+
+        if (mounted) {
+          _showMessage('음성을 중단하지 못했어요.');
+        }
+      }
+    }
+
+    // 음성 출력 설정 저장
+    try {
+      final prefs = await SharedPreferences.getInstance();
+
+      final saved = await prefs.setBool(_aiVoicePreferenceKey, enabled);
+
+      if (!saved) {
+        throw StateError('AI 음성 설정 저장 실패');
+      }
+    } catch (error) {
+      debugPrint(
+        'AI 음성 설정 저장 오류: '
+        '${error.runtimeType}',
+      );
+
+      if (mounted) {
+        _showMessage('음성 설정을 저장하지 못했어요.');
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isSavingVoicePreference = false;
+        });
+      }
+    }
+  }
+
+  // ==========================================================
+  // 11. AI 음성 재생 중단
+  // ==========================================================
+
+  Future<void> _stopAiSpeech() async {
+    // 이전 재생 요청 무효화
+    _speechPlaybackGeneration++;
+
+    await _tts.stop();
+  }
+
+  // ==========================================================
+  // 12. AI 음성 출력 가능 여부
+  // ==========================================================
+
+  bool get _canSpeak =>
+      mounted &&
+      _aiVoiceEnabled &&
+      !_isChoosingConversation &&
+      !_isListening &&
+      !_isWaiting;
+
+  // ==========================================================
+  // 13. AI 음성 재생
   // ==========================================================
 
   Future<void> _speakAiMessage(String text) async {
-    if (!mounted) return;
+    // 음소거 상태에서는 음성을 재생하지 않음
+    if (!mounted || !_aiVoiceEnabled) {
+      return;
+    }
 
-    setState(() {
-      _isSpeaking = true;
-    });
+    final generation = ++_speechPlaybackGeneration;
 
     try {
+      await _voiceInitFuture;
+
+      if (!_canSpeak || generation != _speechPlaybackGeneration) {
+        return;
+      }
+
       await _tts.stop();
+
+      // 음성 준비 중 음소거하거나 화면을 이동한 경우
+      // 재생하지 않도록 다시 확인
+      if (!_canSpeak || generation != _speechPlaybackGeneration) {
+        return;
+      }
+
+      setState(() {
+        _isSpeaking = true;
+      });
 
       await _tts.speak(text.replaceAll('\n', ' '));
     } catch (error) {
       debugPrint('TTS 재생 오류: ${error.runtimeType}');
+    } finally {
+      if (mounted && generation == _speechPlaybackGeneration) {
+        setState(() {
+          _isSpeaking = false;
+        });
+      }
     }
-
-    if (!mounted) return;
-
-    setState(() {
-      _isSpeaking = false;
-    });
   }
 
   // ==========================================================
-  // 10. 음성 인식 시작
+  // 14. 음성 인식 시작
   // ==========================================================
 
   Future<void> _startListening() async {
@@ -634,15 +780,16 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
         '마이크 권한을 확인하거나 '
         '텍스트로 이야기해 주세요.',
       );
+
       return;
     }
 
     try {
-      await _tts.stop();
-
-      _inputController.clear();
+      await _stopAiSpeech();
 
       if (!mounted) return;
+
+      _inputController.clear();
 
       setState(() {
         _isListening = true;
@@ -674,7 +821,7 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
   }
 
   // ==========================================================
-  // 11. 음성 인식 결과
+  // 15. 음성 인식 결과
   // ==========================================================
 
   void _onSpeechResult(SpeechRecognitionResult result) {
@@ -695,7 +842,7 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
   }
 
   // ==========================================================
-  // 12. 음성 인식 상태 변화
+  // 16. 음성 인식 상태 변화
   // ==========================================================
 
   void _onSpeechStatus(String status) {
@@ -709,7 +856,7 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
   }
 
   // ==========================================================
-  // 13. 음성 인식 오류
+  // 17. 음성 인식 오류
   // ==========================================================
 
   void _onSpeechError(SpeechRecognitionError error) {
@@ -730,7 +877,7 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
   }
 
   // ==========================================================
-  // 14. 음성 인식 종료 후 메시지 전송
+  // 18. 음성 인식 종료 후 메시지 전송
   // ==========================================================
 
   Future<void> _stopListeningAndSend() async {
@@ -758,9 +905,7 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
   }
 
   // ==========================================================
-  // 15. 최근 대화 기록 구성
-  //
-  // 전체 기록 중 최근 10개 메시지만 AI에 전달
+  // 19. 최근 대화 기록 구성
   // ==========================================================
 
   List<Map<String, dynamic>> _buildHistory() {
@@ -777,13 +922,12 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
   }
 
   // ==========================================================
-  // 16. 메시지 전송
+  // 20. 메시지 전송
   //
   // - AI 응답 요청
   // - 대화 기록 저장
   // - 활동 날짜 기록
-  // - TTS 재생
-  // - 429 사용량 초과 안내
+  // - 음성 출력 설정에 따른 TTS 재생
   // ==========================================================
 
   Future<void> _sendMessage() async {
@@ -799,6 +943,7 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
 
     if (userText.length > 2000) {
       _showMessage('한 번에 2,000자까지만 보낼 수 있어요.');
+
       return;
     }
 
@@ -811,12 +956,11 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
 
     try {
       await _speech.stop();
-      await _tts.stop();
+      await _stopAiSpeech();
     } catch (_) {}
 
     if (!mounted) return;
 
-    // 현재 메시지를 제외한 이전 대화 기록
     final history = _buildHistory();
 
     setState(() {
@@ -833,9 +977,6 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
     try {
       // ------------------------------------------------------
       // AI 응답 요청
-      //
-      // daily / career / hobby는
-      // free-conversation-ai 운영 함수로 연결
       // ------------------------------------------------------
 
       final result = await ConversationAiService.getReply(
@@ -851,7 +992,7 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
 
       if (!mounted) return;
 
-      // AI 응답 화면 표시
+      // 음성 출력 여부와 관계없이 AI 텍스트 응답 표시
       setState(() {
         _legacyGoalStep = result.goalStep;
 
@@ -890,7 +1031,10 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
         } catch (error) {
           historySaveFailed = true;
 
-          debugPrint('AI 대화 저장 오류: ${error.runtimeType}');
+          debugPrint(
+            'AI 대화 저장 오류: '
+            '${error.runtimeType}',
+          );
         }
       }
 
@@ -905,7 +1049,10 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
       } catch (error) {
         activitySaveFailed = true;
 
-        debugPrint('활동 날짜 기록 오류: ${error.runtimeType}');
+        debugPrint(
+          '활동 날짜 기록 오류: '
+          '${error.runtimeType}',
+        );
       }
 
       if (!mounted) return;
@@ -926,25 +1073,23 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
         );
       }
 
-      // 기존 TTS 재생 유지
-      unawaited(_speakAiMessage(result.reply));
-    } catch (error) {
       // ------------------------------------------------------
-      // S-TAP AI v2.2
-      // AI 사용량 초과(HTTP 429) 안내
+      // AI 음성 출력
+      //
+      // 음소거 상태에서는 자동으로 재생되지 않음
       // ------------------------------------------------------
 
+      unawaited(_speakAiMessage(result.reply));
+    } catch (error) {
       debugPrint('AI 응답 오류: ${error.runtimeType}');
 
       if (!mounted) return;
 
-      // ConversationAiService가 전달한 안내 메시지
       final rawMessage = error
           .toString()
           .replaceFirst(RegExp(r'^Exception:\s*'), '')
           .trim();
 
-      // 서버에서 사용하는 알려진 429 안내 문구만 허용
       final isQuotaExceeded =
           rawMessage.startsWith('오늘 사용할 수 있는 AI 대화 횟수에 도달했어요.') ||
           rawMessage.startsWith('잠시 대화 요청이 많았어요.') ||
@@ -961,11 +1106,11 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
       });
 
       _showMessage(displayMessage);
-    } // catch 종료
-  } // _sendMessage 함수 종료
+    }
+  }
 
   // ==========================================================
-  // 17. 자동 스크롤
+  // 21. 자동 스크롤
   // ==========================================================
 
   void _scrollToBottom() {
@@ -983,7 +1128,7 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
   }
 
   // ==========================================================
-  // 18. 안내 메시지
+  // 22. 안내 메시지
   // ==========================================================
 
   void _showMessage(String message) {
@@ -995,13 +1140,13 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
   }
 
   // ==========================================================
-  // 19. 리소스 정리
+  // 23. 리소스 정리
   // ==========================================================
 
   @override
   void dispose() {
     unawaited(_speech.cancel());
-    unawaited(_tts.stop());
+    unawaited(_stopAiSpeech());
 
     _inputController.dispose();
     _scrollController.dispose();
@@ -1010,7 +1155,7 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
   }
 
   // ==========================================================
-  // 20. 화면 구성
+  // 24. 화면 구성
   // ==========================================================
 
   @override
@@ -1028,44 +1173,86 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
     return Scaffold(
       backgroundColor: backgroundColor,
 
+      // ======================================================
+      // 상단 메뉴
+      // ======================================================
       appBar: AppBar(
         backgroundColor: backgroundColor,
         surfaceTintColor: backgroundColor,
+
         title: Text(
           widget.domainTitle,
           style: const TextStyle(fontWeight: FontWeight.w900),
         ),
+
         actions: [
+          // --------------------------------------------------
           // 이전 대화 / 새 대화
+          // --------------------------------------------------
+
           IconButton(
             tooltip: '지난 대화 보기 / 새 대화',
+
             onPressed: (_isWaiting || _isListening || _isChoosingConversation)
                 ? null
                 : () {
                     unawaited(_chooseConversation());
                   },
+
             icon: const Icon(Icons.history_rounded),
           ),
 
+          // --------------------------------------------------
           // 마지막 AI 응답 다시 듣기
+          //
+          // 음소거 상태에서는 비활성화
+          // --------------------------------------------------
           IconButton(
             tooltip: 'AI 음성 다시 듣기',
-            onPressed: () {
-              final aiMessages = _messages
-                  .where((message) => !message.isUser)
-                  .toList();
 
-              if (aiMessages.isEmpty) {
-                return;
-              }
+            onPressed: (!_voicePreferenceReady || !_canSpeak)
+                ? null
+                : () {
+                    final aiMessages = _messages
+                        .where((message) => !message.isUser)
+                        .toList();
 
-              unawaited(_speakAiMessage(aiMessages.last.text));
-            },
-            icon: const Icon(Icons.volume_up_outlined),
+                    if (aiMessages.isEmpty) {
+                      return;
+                    }
+
+                    unawaited(_speakAiMessage(aiMessages.last.text));
+                  },
+
+            icon: const Icon(Icons.replay_rounded),
+          ),
+
+          // --------------------------------------------------
+          // AI 음성 출력 ON / OFF
+          // --------------------------------------------------
+          IconButton(
+            tooltip: _aiVoiceEnabled ? 'AI 음성 끄기' : 'AI 음성 켜기',
+
+            onPressed: (!_voicePreferenceReady || _isSavingVoicePreference)
+                ? null
+                : () {
+                    unawaited(_toggleAiVoice());
+                  },
+
+            icon: Icon(
+              _aiVoiceEnabled
+                  ? Icons.volume_up_outlined
+                  : Icons.volume_off_outlined,
+
+              color: _aiVoiceEnabled ? primaryColor : Colors.grey,
+            ),
           ),
         ],
       ),
 
+      // ======================================================
+      // 메인 화면
+      // ======================================================
       body: SafeArea(
         child: Column(
           children: [
@@ -1075,8 +1262,11 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
 
             Container(
               width: double.infinity,
+
               padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+
               color: primaryColor.withValues(alpha: 0.07),
+
               child: Row(
                 children: [
                   const Icon(
@@ -1090,7 +1280,9 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
                   Expanded(
                     child: Text(
                       '$statusText\n'
-                      '${_historySavingEnabled ? "기록 저장 켜짐" : "원문 기록 저장 안 함"}',
+                      '${_historySavingEnabled ? "기록 저장 켜짐" : "원문 기록 저장 안 함"}'
+                      ' · ${_aiVoiceEnabled ? "AI 음성 켜짐" : "AI 음성 꺼짐"}',
+
                       style: const TextStyle(
                         fontSize: 12.5,
                         color: Color(0xFF347B68),
@@ -1108,11 +1300,14 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
             Expanded(
               child: ListView.builder(
                 controller: _scrollController,
+
                 padding: const EdgeInsets.symmetric(
                   horizontal: 16,
                   vertical: 20,
                 ),
+
                 itemCount: _messages.length,
+
                 itemBuilder: (context, index) {
                   final message = _messages[index];
 
@@ -1127,6 +1322,7 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
             if (_isWaiting)
               const Padding(
                 padding: EdgeInsets.only(bottom: 12),
+
                 child: CircularProgressIndicator(
                   strokeWidth: 2,
                   color: primaryColor,
@@ -1138,16 +1334,26 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
             // ------------------------------------------------
             Container(
               padding: const EdgeInsets.fromLTRB(12, 12, 12, 15),
+
               decoration: const BoxDecoration(
                 color: Colors.white,
+
                 border: Border(top: BorderSide(color: Color(0xFFE5EDE9))),
               ),
+
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.end,
+
                 children: [
+                  // ------------------------------------------
                   // 마이크 버튼
+                  //
+                  // AI 음소거 여부와 관계없이 사용 가능
+                  // ------------------------------------------
+
                   IconButton.filledTonal(
                     tooltip: _isListening ? '음성 입력 마치기' : '음성으로 대화하기',
+
                     onPressed: (_isWaiting || _isChoosingConversation)
                         ? null
                         : () {
@@ -1157,6 +1363,7 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
                               unawaited(_startListening());
                             }
                           },
+
                     icon: Icon(
                       _isListening ? Icons.stop_rounded : Icons.mic_rounded,
                     ),
@@ -1164,29 +1371,41 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
 
                   const SizedBox(width: 8),
 
+                  // ------------------------------------------
                   // 텍스트 입력
+                  // ------------------------------------------
                   Expanded(
                     child: TextField(
                       controller: _inputController,
+
                       enabled: !_isWaiting && !_isChoosingConversation,
+
                       minLines: 1,
                       maxLines: 3,
+
                       textInputAction: TextInputAction.send,
+
                       onSubmitted: (_) {
                         unawaited(_sendMessage());
                       },
+
                       decoration: InputDecoration(
                         hintText: _isListening
                             ? '음성을 인식하고 있어요...'
                             : '편하게 이야기해 주세요',
+
                         filled: true,
+
                         fillColor: backgroundColor,
+
                         contentPadding: const EdgeInsets.symmetric(
                           horizontal: 14,
                           vertical: 12,
                         ),
+
                         border: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(18),
+
                           borderSide: BorderSide.none,
                         ),
                       ),
@@ -1195,18 +1414,23 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
 
                   const SizedBox(width: 8),
 
-                  // 메시지 전송
+                  // ------------------------------------------
+                  // 메시지 전송 버튼
+                  // ------------------------------------------
                   IconButton.filled(
                     tooltip: '메시지 보내기',
+
                     onPressed: (_isWaiting || _isChoosingConversation)
                         ? null
                         : () {
                             unawaited(_sendMessage());
                           },
+
                     style: IconButton.styleFrom(
                       backgroundColor: primaryColor,
                       foregroundColor: Colors.white,
                     ),
+
                     icon: const Icon(Icons.send_rounded),
                   ),
                 ],
@@ -1219,30 +1443,39 @@ class _AiConversationScreenState extends State<AiConversationScreen> {
   }
 
   // ==========================================================
-  // 21. 채팅 메시지 말풍선
+  // 25. 채팅 메시지 말풍선
   // ==========================================================
 
   Widget _buildMessageBubble(_ChatMessage message) {
     return Align(
       alignment: message.isUser ? Alignment.centerRight : Alignment.centerLeft,
+
       child: Container(
         constraints: BoxConstraints(
           maxWidth: MediaQuery.sizeOf(context).width * 0.83,
         ),
+
         margin: const EdgeInsets.only(bottom: 12),
+
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+
         decoration: BoxDecoration(
           color: message.isUser ? primaryColor : Colors.white,
+
           borderRadius: BorderRadius.circular(19),
+
           border: message.isUser
               ? null
               : Border.all(color: const Color(0xFFE6ECE9)),
         ),
+
         child: Text(
           message.text,
+
           style: TextStyle(
             fontSize: 14.5,
             height: 1.55,
+
             color: message.isUser ? Colors.white : const Color(0xFF25312B),
           ),
         ),
